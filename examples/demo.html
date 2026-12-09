@@ -1,0 +1,40 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Demo screen</title>
+<style>
+  :root { --accent: #ff7a45; }
+  * { box-sizing: border-box; }
+  html { background: #14121f; }
+  body {
+    margin: 0; min-height: 100vh; color: #fff;
+    font: 15px/1.4 -apple-system, system-ui, sans-serif;
+    background: radial-gradient(120% 70% at 50% 0%, #3b2a6b 0%, #14121f 60%);
+    padding: calc(env(safe-area-inset-top) + 20px) 20px calc(env(safe-area-inset-bottom) + 20px);
+  }
+  .eyebrow { color: #b7a9e6; font-size: 13px; letter-spacing: .08em; text-transform: uppercase; }
+  h1 { font-size: 34px; line-height: 1.1; margin: 6px 0 24px; }
+  .ring { width: 220px; height: 220px; margin: 0 auto 28px; border-radius: 50%;
+    background: conic-gradient(var(--accent) 0 var(--p, 72%), #2a2540 0); display: grid; place-items: center; }
+  .ring div { width: 184px; height: 184px; border-radius: 50%; background: #17142a; display: grid; place-items: center; text-align: center; }
+  .ring b { font-size: 44px; display: block; }
+  .row { display: flex; gap: 12px; }
+  .card { flex: 1; background: #ffffff10; border: 1px solid #ffffff14; border-radius: 18px; padding: 14px; }
+  .card small { color: #a59fc2; display: block; }
+  .card b { font-size: 22px; }
+  button { margin-top: 24px; width: 100%; border: 0; border-radius: 999px; padding: 17px;
+    font: 600 17px -apple-system, system-ui; color: #1b1030; background: var(--accent); }
+</style>
+</head>
+<body>
+  <div class="eyebrow">Tuesday</div>
+  <h1>Morning run</h1>
+  <div class="ring"><div><span><b>7.2</b>of 10 km</span></div></div>
+  <div class="row">
+    <div class="card"><small>Pace</small><b>5'12"</b></div>
+    <div class="card"><small>Time</small><b>37:30</b></div>
+  </div>
+  <button>Keep going</button>
+</body>
+</html>

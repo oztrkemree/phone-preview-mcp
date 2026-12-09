@@ -1,0 +1,13 @@
+{
+  "name": "phone-preview-mcp",
+  "version": "1.0.0",
+  "description": "MCP server that puts the screen your AI agent just designed on your real phone. One tool call, the phone reloads by itself.",
+  "type": "module",
+  "bin": { "phone-preview-mcp": "server.mjs" },
+  "files": ["server.mjs"],
+  "scripts": { "start": "node server.mjs", "test": "node test.mjs" },
+  "engines": { "node": ">=18" },
+  "keywords": ["mcp", "model-context-protocol", "claude", "mobile", "preview", "design", "live-reload"],
+  "repository": { "type": "git", "url": "git+https://github.com/oztrkemree/phone-preview-mcp.git" },
+  "license": "MIT"
+}
