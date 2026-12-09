@@ -29,13 +29,14 @@ const CLIENT = v => `<script>(()=>{
 const v=${v},k='__pp_scroll';
 const y=sessionStorage.getItem(k);if(y!==null){sessionStorage.removeItem(k);addEventListener('load',()=>scrollTo(0,+y))}
 const q=new URLSearchParams({w:innerWidth,h:innerHeight,dpr:devicePixelRatio,ua:navigator.userAgent,sa:matchMedia('(display-mode: standalone)').matches||navigator.standalone?1:0});
+if(q.get('sa')==='0'&&!sessionStorage.getItem('__pp_hint')){sessionStorage.setItem('__pp_hint',1);addEventListener('load',()=>{const d=document.createElement('div');d.textContent=/Android/.test(navigator.userAgent)?'Full screen: menu \u22ee > Add to Home screen':'Full screen: Share > Add to Home Screen, then open it from there';d.style.cssText='position:fixed;left:12px;right:12px;top:calc(env(safe-area-inset-top) + 12px);z-index:2147483647;padding:12px 14px;border-radius:14px;background:rgba(20,18,31,.92);color:#fff;font:600 14px -apple-system,system-ui;text-align:center;box-shadow:0 6px 24px rgba(0,0,0,.4)';d.onclick=()=>d.remove();document.body.append(d);setTimeout(()=>d.remove(),5000)})}
 const go=()=>{const e=new EventSource('/__events?'+q);e.onmessage=m=>{if(+m.data!==v){sessionStorage.setItem(k,scrollY);location.reload()}};e.onerror=()=>{e.close();setTimeout(go,1000)}};go()})()</script>`;
 
 function prepare(html) {
   const head = (/<meta[^>]+name=["']?viewport/i.test(html) ? '' : '<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">')
     + '<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes">'
     + '<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"><meta name="apple-mobile-web-app-title" content="Live Preview">'
-    + '<link rel="apple-touch-icon" href="/__icon.png"><link rel="icon" href="/__icon.png">'
+    + '<link rel="apple-touch-icon" href="/__icon.png"><link rel="icon" href="/__icon.png"><link rel="manifest" href="/__manifest.json">'
     + CLIENT(version);
   if (/<head[^>]*>/i.test(html)) return html.replace(/<head[^>]*>/i, m => m + head);
   if (/<!doctype[^>]*>/i.test(html)) return html.replace(/<!doctype[^>]*>/i, m => m + head);
@@ -119,6 +120,10 @@ function startServer() {
           } catch { res.writeHead(400); res.end(); }
         });
         return;
+      }
+      if (p === '/__manifest.json') {
+        res.writeHead(200, { 'Content-Type': 'application/manifest+json' });
+        return res.end(JSON.stringify({ name: 'Live Preview', short_name: 'Live Preview', start_url: '/', display: 'standalone', background_color: '#000000', icons: [{ src: '/__icon.png', sizes: '180x180', type: 'image/png' }] }));
       }
       if (p === '/__icon.png') {
         res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'max-age=86400' });

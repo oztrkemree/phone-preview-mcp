@@ -53,6 +53,7 @@ try {
   const html = await (await fetch(`${BASE}/`)).text();
   check(/<head><meta name="viewport"/.test(html) && /hello/.test(html) && /__events/.test(html), 'page gets viewport and reload script');
 
+  check((await (await fetch(`${BASE}/__manifest.json`)).json()).display === 'standalone', 'manifest asks for full screen');
   const icon = Buffer.from(await (await fetch(`${BASE}/__icon.png`)).arrayBuffer());
   check(icon.subarray(1, 4).toString() === 'PNG' && icon.readUInt32BE(16) === 180, 'home screen icon is a 180px PNG');
 
