@@ -1,0 +1,16 @@
+{
+  "name": "phone-preview",
+  "version": "1.1.0",
+  "description": "See the screens your agent designs on your real phone. Each screen gets a QR code for your mockups; phones reload by themselves.",
+  "author": { "name": "Emre Ozturk", "url": "https://github.com/oztrkemree" },
+  "homepage": "https://github.com/oztrkemree/phone-preview-mcp",
+  "repository": "https://github.com/oztrkemree/phone-preview-mcp",
+  "license": "MIT",
+  "keywords": ["mobile", "preview", "design", "mockup", "qr", "live-reload"],
+  "mcpServers": {
+    "phone-preview": {
+      "command": "node",
+      "args": ["${CLAUDE_PLUGIN_ROOT}/server.mjs"]
+    }
+  }
+}

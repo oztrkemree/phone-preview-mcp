@@ -1,94 +1,104 @@
 #!/usr/bin/env node
 // phone-preview-mcp: an MCP server (stdio) plus a tiny web server on your Wi-Fi.
 // The agent calls `send_to_phone`; every phone that has the page open reloads by itself.
+// Each screen also gets its own address and QR code, so a mockup can carry a "scan me" next to every frame.
 // No dependencies.
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import zlib from 'node:zlib';
+import { qrSvg, png } from './qr.mjs';
 
 const PORT = Number(process.env.PHONE_PREVIEW_PORT || 7777);
 const TYPES = { '.html': 'text/html; charset=utf-8', '.htm': 'text/html; charset=utf-8', '.css': 'text/css', '.js': 'text/javascript', '.mjs': 'text/javascript', '.json': 'application/json', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif', '.svg': 'image/svg+xml', '.avif': 'image/avif', '.woff': 'font/woff', '.woff2': 'font/woff2', '.ttf': 'font/ttf', '.otf': 'font/otf', '.mp4': 'video/mp4' };
 const IMAGES = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.svg', '.avif']);
+const waiting = msg => `<!doctype html><html><head><title>Phone preview</title><style>html,body{margin:0;height:100%;background:#0b0b0f}body{display:grid;place-items:center;color:#8a8a99;font:16px -apple-system,system-ui;text-align:center;padding:24px;box-sizing:border-box}</style></head><body>${msg}</body></html>`;
 
-let page = '<!doctype html><html><head><title>Phone preview</title></head><body style="margin:0;height:100vh;display:grid;place-items:center;background:#0b0b0f;color:#8a8a99;font:16px -apple-system,system-ui;text-align:center;padding:24px;box-sizing:border-box">Connected.<br>Ask your agent to send a screen here.</body></html>';
-let root = null; // folder of the last sent file; relative assets are served from it
-let version = 0;
-const phones = new Map(); // response -> { w, h, dpr, device, standalone }
+const screens = new Map(); // name -> { html, folder, version }; insertion order = order sent
+let latest = null; // name of the last screen sent
+let version = 0; // bumps on every send
+const clients = new Map(); // SSE response -> { screen ('' = follow latest), embed, w, h, dpr, device, standalone }
 let isServer = false;
 
 // iPhones resolve the Mac's Bonjour name, which survives a new DHCP address; the IP is the fallback.
 const lanIp = () => Object.values(os.networkInterfaces()).flat().find(a => a.family === 'IPv4' && !a.internal)?.address;
-const urls = () => {
-  const host = os.hostname();
-  return [host.endsWith('.local') && `http://${host}:${PORT}`, lanIp() && `http://${lanIp()}:${PORT}`].filter(Boolean);
-};
+const base = () => os.hostname().endsWith('.local') ? `http://${os.hostname()}:${PORT}` : `http://${lanIp() ?? 'localhost'}:${PORT}`;
+const bases = () => [...new Set([base(), lanIp() && `http://${lanIp()}:${PORT}`].filter(Boolean))];
+const screenUrl = name => `${base()}/s/${name}/`;
+const slug = s => String(s).toLowerCase().normalize('NFKD').replace(/[^\w\s-]/g, '').trim().replace(/[\s_]+/g, '-').replace(/-+/g, '-').slice(0, 48) || 'screen';
+const esc = s => String(s).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
 
-const CLIENT = v => `<script>(()=>{
-const v=${v},k='__pp_scroll';
+// Injected into every page: reload when our screen changes, keep the scroll position, report the device,
+// send desktops to the pairing page, and tell browser-tab users how to get full screen.
+const CLIENT = (screen, v, desk = false) => `<script>(()=>{
+const S=${JSON.stringify(screen).replace(/</g, '\\u003c')},v=${v},q0=new URLSearchParams(location.search),E=q0.has('embed')||${desk},k='__pp_scroll';
+if(!E&&top===self&&!/Mobi|Android|iPhone|iPad/.test(navigator.userAgent)&&navigator.maxTouchPoints<2&&!q0.has('phone')){location.replace('/desk');return}
 const y=sessionStorage.getItem(k);if(y!==null){sessionStorage.removeItem(k);addEventListener('load',()=>scrollTo(0,+y))}
-const q=new URLSearchParams({w:innerWidth,h:innerHeight,dpr:devicePixelRatio,ua:navigator.userAgent,sa:matchMedia('(display-mode: standalone)').matches||navigator.standalone?1:0});
-if(q.get('sa')==='0'&&!sessionStorage.getItem('__pp_hint')){sessionStorage.setItem('__pp_hint',1);addEventListener('load',()=>{const d=document.createElement('div');d.textContent=/Android/.test(navigator.userAgent)?'Full screen: menu \u22ee > Add to Home screen':'Full screen: Share > Add to Home Screen, then open it from there';d.style.cssText='position:fixed;left:12px;right:12px;top:calc(env(safe-area-inset-top) + 12px);z-index:2147483647;padding:12px 14px;border-radius:14px;background:rgba(20,18,31,.92);color:#fff;font:600 14px -apple-system,system-ui;text-align:center;box-shadow:0 6px 24px rgba(0,0,0,.4)';d.onclick=()=>d.remove();document.body.append(d);setTimeout(()=>d.remove(),5000)})}
+const sa=matchMedia('(display-mode: standalone)').matches||navigator.standalone;
+const q=new URLSearchParams({s:S,w:innerWidth,h:innerHeight,dpr:devicePixelRatio,ua:navigator.userAgent,sa:sa?1:0});if(E)q.set('embed',1);
+if(!E&&!sa&&!sessionStorage.getItem('__pp_hint')){sessionStorage.setItem('__pp_hint',1);addEventListener('load',()=>{const d=document.createElement('div');d.textContent=/Android/.test(navigator.userAgent)?'Full screen: menu \\u22ee > Add to Home screen':'Full screen: Share > Add to Home Screen, then open it from there';d.style.cssText='position:fixed;left:12px;right:12px;top:calc(env(safe-area-inset-top) + 12px);z-index:2147483647;padding:12px 14px;border-radius:14px;background:rgba(20,18,31,.92);color:#fff;font:600 14px -apple-system,system-ui;text-align:center;box-shadow:0 6px 24px rgba(0,0,0,.4)';d.onclick=()=>d.remove();document.body.append(d);setTimeout(()=>d.remove(),5000)})}
 const go=()=>{const e=new EventSource('/__events?'+q);e.onmessage=m=>{if(+m.data!==v){sessionStorage.setItem(k,scrollY);location.reload()}};e.onerror=()=>{e.close();setTimeout(go,1000)}};go()})()</script>`;
 
-function prepare(html) {
+function prepare(html, screen, v) {
   const head = (/<meta[^>]+name=["']?viewport/i.test(html) ? '' : '<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">')
     + '<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes">'
     + '<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"><meta name="apple-mobile-web-app-title" content="Live Preview">'
     + '<link rel="apple-touch-icon" href="/__icon.png"><link rel="icon" href="/__icon.png"><link rel="manifest" href="/__manifest.json">'
-    + CLIENT(version);
+    + CLIENT(screen, v);
   if (/<head[^>]*>/i.test(html)) return html.replace(/<head[^>]*>/i, m => m + head);
   if (/<!doctype[^>]*>/i.test(html)) return html.replace(/<!doctype[^>]*>/i, m => m + head);
   return head + html;
 }
 
-// Home screen icon (180x180 PNG): an orange phone on a dark tile, drawn here to stay dependency-free.
-const ICON = (() => {
-  const S = 180, rows = [];
-  const inRect = (x, y, x0, y0, x1, y1, r) => {
-    if (x < x0 || x > x1 || y < y0 || y > y1) return false;
-    const cx = Math.max(x0 + r, Math.min(x, x1 - r)), cy = Math.max(y0 + r, Math.min(y, y1 - r));
-    return (x - cx) ** 2 + (y - cy) ** 2 <= r * r;
-  };
-  for (let y = 0; y < S; y++) {
-    const row = [0]; // filter: none
-    for (let x = 0; x < S; x++) {
-      const body = inRect(x, y, 54, 26, 126, 154, 16), screen = inRect(x, y, 62, 38, 118, 136, 8), bar = inRect(x, y, 78, 143, 102, 147, 2);
-      row.push(...(screen || bar ? [43, 36, 74] : body ? [255, 122, 69] : [20, 18, 31]));
-    }
-    rows.push(...row);
-  }
-  const crcTable = Array.from({ length: 256 }, (_, n) => { for (let k = 0; k < 8; k++) n = n & 1 ? 0xedb88320 ^ (n >>> 1) : n >>> 1; return n >>> 0; });
-  const crc = buf => { let c = ~0; for (const b of buf) c = crcTable[(c ^ b) & 255] ^ (c >>> 8); return ~c >>> 0; };
-  const chunk = (type, data) => {
-    const len = Buffer.alloc(4); len.writeUInt32BE(data.length);
-    const td = Buffer.concat([Buffer.from(type), data]);
-    const c = Buffer.alloc(4); c.writeUInt32BE(crc(td));
-    return Buffer.concat([len, td, c]);
-  };
-  const ihdr = Buffer.alloc(13); ihdr.writeUInt32BE(S, 0); ihdr.writeUInt32BE(S, 4); ihdr[8] = 8; ihdr[9] = 2; // 8-bit RGB
-  return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk('IHDR', ihdr), chunk('IDAT', zlib.deflateSync(Buffer.from(rows))), chunk('IEND', Buffer.alloc(0))]);
-})();
+// Home screen icon: an orange phone on a dark tile.
+const inRect = (x, y, x0, y0, x1, y1, r) => {
+  if (x < x0 || x > x1 || y < y0 || y > y1) return false;
+  const cx = Math.max(x0 + r, Math.min(x, x1 - r)), cy = Math.max(y0 + r, Math.min(y, y1 - r));
+  return (x - cx) ** 2 + (y - cy) ** 2 <= r * r;
+};
+const ICON = png(180, 180, (x, y) => inRect(x, y, 62, 38, 118, 136, 8) || inRect(x, y, 78, 143, 102, 147, 2) ? [43, 36, 74] : inRect(x, y, 54, 26, 126, 154, 16) ? [255, 122, 69] : [20, 18, 31]);
+const MANIFEST = JSON.stringify({ name: 'Live Preview', short_name: 'Live Preview', start_url: '/', display: 'standalone', background_color: '#000000', icons: [{ src: '/__icon.png', sizes: '180x180', type: 'image/png' }] });
 
 // Images go inline, so sending ~/Desktop/shot.png does not serve the rest of the Desktop.
 const imagePage = (data, ext) => `<!doctype html><html><head><style>html,body{margin:0;background:#000}img{display:block;width:100vw;height:auto}</style></head><body><img src="data:${TYPES[ext]};base64,${data.toString('base64')}"></body></html>`;
 
-function deviceName(ua = '') {
-  if (/iPhone/.test(ua)) return 'iPhone';
-  if (/iPad|Macintosh.*Mobile/.test(ua)) return 'iPad';
-  if (/Android/.test(ua)) return /Mobile/.test(ua) ? 'Android phone' : 'Android tablet';
-  return 'browser';
+// The page a computer sees: scan to pair, and every screen live in a phone frame with its own QR.
+function deskPage() {
+  const cards = [...screens.keys()].reverse().map(n => `<figure><div class="phone"><iframe src="/s/${n}/?embed" title="${esc(n)}"></iframe></div>
+<figcaption><div class="qr">${qrSvg(screenUrl(n), { border: 2 })}</div><div><b>${esc(n)}</b>${n === latest ? '<span>latest</span>' : ''}<a href="/s/${n}/?phone" target="_blank">${esc(screenUrl(n))}</a></div></figcaption></figure>`).join('');
+  return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Phone preview</title>
+<link rel="icon" href="/__icon.png"><style>
+*{box-sizing:border-box}html{background:#0d0c14;color:#ecebf5;font:15px/1.5 -apple-system,system-ui,sans-serif}body{margin:0;padding:40px max(5vw,20px) 64px}
+header{display:flex;gap:32px;align-items:center;flex-wrap:wrap;margin-bottom:44px}
+header .qr{width:200px;border-radius:16px;overflow:hidden;flex:none}
+h1{font-size:34px;line-height:1.1;margin:0 0 10px}p{margin:0 0 6px;color:#a7a3c2;max-width:52ch}code{color:#ff9a6e;font-size:14px}
+.grid{display:flex;flex-wrap:wrap;gap:36px}figure{margin:0;width:300px}
+.phone{width:300px;height:620px;border-radius:44px;padding:10px;background:#1d1b28;box-shadow:inset 0 0 0 2px #34314a,0 24px 60px #0008;overflow:hidden}
+.phone iframe{width:390px;height:836px;border:0;border-radius:44px;transform:scale(.7179);transform-origin:0 0;background:#000}
+figcaption{display:flex;gap:14px;align-items:center;margin-top:16px}figcaption .qr{width:84px;flex:none;border-radius:8px;overflow:hidden}
+figcaption b{display:block;font-size:16px}figcaption span{font-size:12px;color:#14121f;background:#ff7a45;border-radius:99px;padding:1px 8px;margin-left:6px}
+figcaption a{display:block;color:#a7a3c2;font-size:12px;word-break:break-all}.empty{color:#a7a3c2;border:1px dashed #34314a;border-radius:20px;padding:40px;max-width:520px}
+</style>${CLIENT('', version, true)}</head><body>
+<header><div class="qr">${qrSvg(`${base()}/`, { border: 2 })}</div><div><h1>Scan to preview on your phone</h1>
+<p>Same Wi-Fi as this computer. The phone shows the latest screen and reloads by itself.</p><p>Full screen: on iPhone, Share &gt; Add to Home Screen; on Android, menu &gt; Add to Home screen.</p><p><code>${esc(base())}</code></p></div></header>
+${cards ? `<div class="grid">${cards}</div>` : '<div class="empty">No screens yet. Ask your agent to design one and send it to your phone.</div>'}
+</body></html>`;
 }
-const describe = () => [...phones.values()].map(p => `${p.device} ${p.w}x${p.h} @${p.dpr}x${p.standalone ? ', full screen' : ', in browser'}`);
 
-function publish(html, folder) {
-  page = html; root = folder; version++;
-  for (const res of phones.keys()) res.write(`data: ${version}\n\n`);
-  return { version, phones: describe() };
+const deviceName = (ua = '') => /iPhone/.test(ua) ? 'iPhone' : /iPad|Macintosh.*Mobile/.test(ua) ? 'iPad' : /Android/.test(ua) ? (/Mobile/.test(ua) ? 'Android phone' : 'Android tablet') : 'browser';
+const describe = (only = () => true) => [...clients.values()].filter(c => !c.embed && only(c)).map(c => `${c.device} ${c.w}x${c.h} @${c.dpr}x, ${c.standalone ? 'full screen' : 'in browser'}, ${c.screen ? `on "${c.screen}"` : 'following the latest screen'}`);
+
+function publish(html, folder, name) {
+  version++;
+  screens.delete(name); // re-insert so the order is "last sent last"
+  screens.set(name, { html, folder, version });
+  latest = name;
+  const shows = c => !c.screen || c.screen === name;
+  for (const [res, c] of clients) if (shows(c)) res.write(`data: ${version}\n\n`);
+  return { version, phones: describe(shows), others: describe(c => !shows(c)).length };
 }
 
-function status() { return { version, phones: describe(), urls: urls() }; }
+function status() { return { version, phones: describe(), base: base(), urls: bases(), screens: [...screens.keys()] }; }
 
 const LOCAL = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
 function startServer() {
@@ -96,14 +106,15 @@ function startServer() {
     const server = http.createServer((req, res) => {
       const url = new URL(req.url, 'http://x');
       let p; try { p = decodeURIComponent(url.pathname); } catch { res.writeHead(400); return res.end(); }
+      const send = (code, type, body, cache = 'no-store') => { res.writeHead(code, { 'Content-Type': type, 'Cache-Control': cache }); res.end(body); };
 
       if (p === '/__events') {
-        const q = url.searchParams;
+        const q = url.searchParams, screen = q.get('s') ?? '';
         res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' });
-        res.write(`data: ${version}\n\n`); // a phone waking from sleep catches up on what it missed
-        phones.set(res, { w: +q.get('w') || 0, h: +q.get('h') || 0, dpr: +q.get('dpr') || 1, device: deviceName(q.get('ua')), standalone: q.get('sa') === '1' });
+        res.write(`data: ${screen ? screens.get(screen)?.version ?? 0 : version}\n\n`); // a phone waking from sleep catches up
+        clients.set(res, { screen, embed: q.has('embed'), w: +q.get('w') || 0, h: +q.get('h') || 0, dpr: +q.get('dpr') || 1, device: deviceName(q.get('ua')), standalone: q.get('sa') === '1' });
         const ping = setInterval(() => res.write(': ping\n\n'), 25000); // keeps proxies and sleepy radios from dropping the stream
-        req.on('close', () => { clearInterval(ping); phones.delete(res); });
+        req.on('close', () => { clearInterval(ping); clients.delete(res); });
         return;
       }
       // Other agent sessions on this Mac hand their screens to whichever process owns the port.
@@ -115,34 +126,34 @@ function startServer() {
         req.on('data', c => body += c);
         req.on('end', () => {
           try {
-            const out = p === '/__status' ? status() : (({ html, folder }) => publish(String(html), folder ?? null))(JSON.parse(body));
-            res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(out));
+            const out = p === '/__status' ? status() : (({ html, folder, name }) => publish(String(html), folder ?? null, slug(name)))(JSON.parse(body));
+            send(200, 'application/json', JSON.stringify(out));
           } catch { res.writeHead(400); res.end(); }
         });
         return;
       }
-      if (p === '/__manifest.json') {
-        res.writeHead(200, { 'Content-Type': 'application/manifest+json' });
-        return res.end(JSON.stringify({ name: 'Live Preview', short_name: 'Live Preview', start_url: '/', display: 'standalone', background_color: '#000000', icons: [{ src: '/__icon.png', sizes: '180x180', type: 'image/png' }] }));
+      if (p === '/__manifest.json') return send(200, 'application/manifest+json', MANIFEST);
+      if (p === '/__icon.png') return send(200, 'image/png', ICON, 'max-age=86400');
+      if (p === '/desk') return send(200, 'text/html; charset=utf-8', deskPage());
+
+      // /s/<name>/ is one screen; everything else follows the latest screen.
+      let name = latest, rest = p;
+      const m = p.match(/^\/s\/([^/]+)(\/.*)?$/);
+      if (m) {
+        name = m[1]; rest = m[2] ?? '';
+        if (!rest) { res.writeHead(301, { Location: `/s/${encodeURIComponent(name)}/${url.search}` }); return res.end(); } // relative assets need the slash
       }
-      if (p === '/__icon.png') {
-        res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'max-age=86400' });
-        return res.end(ICON);
+      const sc = screens.get(name);
+      if (rest === '/') {
+        if (m && !sc) return send(404, 'text/html; charset=utf-8', prepare(waiting(`No screen named "${esc(name)}" yet.`), name, 0));
+        return send(200, 'text/html; charset=utf-8', prepare(sc?.html ?? waiting('Connected.<br>Ask your agent to send a screen here.'), m ? name : '', m ? sc.version : version));
       }
-      if (p === '/') {
-        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
-        return res.end(prepare(page));
-      }
-      const file = root && path.resolve(root, '.' + p);
-      if (!file || !file.startsWith(path.resolve(root) + path.sep)) { res.writeHead(404); return res.end(); }
-      fs.readFile(file, (err, data) => {
-        if (err) { res.writeHead(404); return res.end(); }
-        res.writeHead(200, { 'Content-Type': TYPES[path.extname(file).toLowerCase()] ?? 'application/octet-stream', 'Cache-Control': 'no-store' });
-        res.end(data);
-      });
+      const file = sc?.folder && path.resolve(sc.folder, '.' + rest);
+      if (!file || !file.startsWith(path.resolve(sc.folder) + path.sep)) { res.writeHead(404); return res.end(); }
+      fs.readFile(file, (err, data) => err ? (res.writeHead(404), res.end()) : send(200, TYPES[path.extname(file).toLowerCase()] ?? 'application/octet-stream', data));
     });
     server.once('error', reject);
-    server.listen(PORT, '0.0.0.0', () => { isServer = true; console.error(`phone-preview: open ${urls().join(' or ')} on your phone`); resolve(); });
+    server.listen(PORT, '0.0.0.0', () => { isServer = true; console.error(`phone-preview: open ${base()} on your phone, or http://localhost:${PORT}/desk on this computer`); resolve(); });
   });
 }
 
@@ -160,33 +171,36 @@ async function call(endpoint, local, body) {
   }
 }
 
-const HOW_TO_CONNECT = u => `No phone is connected. On a phone on the same Wi-Fi, open ${u.join(' or ')}. For full screen without browser bars: Share > Add to Home Screen, then open it from the home screen.`;
-
 const TOOLS = [
   {
     name: 'send_to_phone',
-    description: 'Show a screen on the phones that have the preview page open; they reload by themselves. '
-      + 'Send one screen at a time and do not draw a phone frame: the page fills the whole phone. '
-      + 'Size with 100%/100vw instead of fixed pixel widths, and pad for the notch and home bar with env(safe-area-inset-top) and env(safe-area-inset-bottom). '
-      + 'Give <html> a solid background color too, or the browser paints the status bar area white. '
+    description: 'Show a mobile screen on real phones over Wi-Fi; phones with the preview open reload by themselves. '
+      + 'Send one screen per call and do not draw a phone frame: the page fills the whole phone. '
+      + 'Size with 100%/100vw instead of fixed pixel widths, pad for the notch and home bar with env(safe-area-inset-top) and env(safe-area-inset-bottom), '
+      + 'and give <html> a solid background color, or the browser paints the status bar area white. '
       + 'Pass `html` for a self-contained page, or `file` for an HTML file (its whole folder is served on the Wi-Fi so relative images, fonts and CSS work; keep the design in its own folder) or an image (PNG, JPG, WebP, GIF, SVG), shown at full width. '
-      + 'The result lists each connected phone with its CSS viewport size and pixel ratio.',
+      + 'Give each distinct screen or state a `name` (e.g. "profile-verified"); sending the same name again updates it in place. '
+      + 'The result gives the screen\'s own address and an inline SVG QR code for it. When you also build a mockup or design page for people, put that QR next to the matching phone frame with a short "Scan to view on your phone" line, so anyone can open that exact screen.',
     inputSchema: {
       type: 'object',
       properties: {
         html: { type: 'string', description: 'A complete HTML document.' },
         file: { type: 'string', description: 'Absolute path to an HTML file or an image. Use instead of html.' },
+        name: { type: 'string', description: 'Short name of the screen or state, like "checkout" or "profile-verified". Defaults to the file name, or "screen".' },
       },
     },
   },
   {
     name: 'phone_status',
-    description: 'List the connected phones (device, CSS viewport size, pixel ratio) and the address to open on a phone. Call it before designing to size the screen for the real device.',
+    description: 'Connected phones (device, CSS viewport size, pixel ratio, which screen they show), the screens sent so far, the address to open on a phone and a QR code for it. '
+      + 'Call it before designing to size screens for the real device, or when the user asks how to connect a phone.',
     inputSchema: { type: 'object', properties: {} },
   },
 ];
 
-async function sendToPhone({ html, file }) {
+const connectHelp = s => `To connect a phone: on the same Wi-Fi, scan the QR code or open ${s.urls.join(' or ')}. For full screen without browser bars, Share > Add to Home Screen (Android: menu > Add to Home screen) and open it from there. On this computer, http://localhost:${PORT}/desk shows every screen with its own QR code.`;
+
+async function sendToPhone({ html, file, name }) {
   let folder = null;
   if (file) {
     const abs = path.resolve(file);
@@ -194,36 +208,53 @@ async function sendToPhone({ html, file }) {
     const ext = path.extname(abs).toLowerCase();
     if (IMAGES.has(ext)) html = imagePage(fs.readFileSync(abs), ext);
     else { html = fs.readFileSync(abs, 'utf8'); folder = path.dirname(abs); }
+    name ??= path.basename(abs, ext);
   }
   if (!html) throw new Error('pass html or file');
-  const { version: v, phones: list } = await call('/__publish', () => publish(html, folder), { html, folder });
-  if (list.length) return `Sent (version ${v}). Reloaded on ${list.length} phone${list.length > 1 ? 's' : ''}: ${list.join('; ')}.`;
-  return `Sent (version ${v}) and kept for later. ${HOW_TO_CONNECT((await call('/__status', status)).urls)}`;
+  const n = slug(name ?? 'screen');
+  const { version: v, phones, others } = await call('/__publish', () => publish(html, folder, n), { html, folder, name: n });
+  const url = screenUrl(n);
+  const lines = [
+    phones.length ? `Sent "${n}" (version ${v}). Reloaded on ${phones.length} phone${phones.length > 1 ? 's' : ''}: ${phones.join('; ')}.`
+      : others ? `Sent "${n}" (version ${v}). ${others} phone${others > 1 ? 's are' : ' is'} open on other screens and kept them; scan this screen's QR to open it.`
+      : `Sent "${n}" (version ${v}) and kept for later; no phone is connected yet.`,
+    `This screen's address: ${url}`,
+    'QR code for it (inline SVG, put it next to this screen in any mockup page):',
+    qrSvg(url, { border: 2 }),
+  ];
+  if (!phones.length && !others) lines.push(connectHelp(await call('/__status', status)));
+  return lines.join('\n');
 }
 
 async function phoneStatus() {
   const s = await call('/__status', status);
-  return s.phones.length ? `Connected: ${s.phones.join('; ')}. Address: ${s.urls.join(' or ')}.` : HOW_TO_CONNECT(s.urls);
+  return [
+    s.phones.length ? `Connected: ${s.phones.join('; ')}.` : 'No phone is connected.',
+    s.screens.length ? `Screens: ${s.screens.join(', ')}.` : 'No screens sent yet.',
+    connectHelp(s),
+    'QR code for the address (inline SVG):',
+    qrSvg(`${s.base}/`, { border: 2 }),
+  ].join('\n');
 }
 
 const HANDLERS = { send_to_phone: sendToPhone, phone_status: phoneStatus };
 
 // MCP over stdio: one JSON-RPC message per line. stdout carries the protocol only; logs go to stderr.
-const send = m => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...m }) + '\n');
+const reply = m => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...m }) + '\n');
 async function handle(m) {
   if (m.id === undefined) return; // notification
   switch (m.method) {
     case 'initialize':
-      return send({ id: m.id, result: { protocolVersion: m.params?.protocolVersion ?? '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'phone-preview', version: '1.0.0' } } });
-    case 'tools/list': return send({ id: m.id, result: { tools: TOOLS } });
-    case 'ping': return send({ id: m.id, result: {} });
+      return reply({ id: m.id, result: { protocolVersion: m.params?.protocolVersion ?? '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'phone-preview', version: '1.1.0' } } });
+    case 'tools/list': return reply({ id: m.id, result: { tools: TOOLS } });
+    case 'ping': return reply({ id: m.id, result: {} });
     case 'tools/call': {
       const fn = HANDLERS[m.params?.name];
-      if (!fn) return send({ id: m.id, error: { code: -32602, message: `unknown tool: ${m.params?.name}` } });
-      try { return send({ id: m.id, result: { content: [{ type: 'text', text: await fn(m.params.arguments ?? {}) }] } }); }
-      catch (e) { return send({ id: m.id, result: { content: [{ type: 'text', text: `Failed: ${e.message}` }], isError: true } }); }
+      if (!fn) return reply({ id: m.id, error: { code: -32602, message: `unknown tool: ${m.params?.name}` } });
+      try { return reply({ id: m.id, result: { content: [{ type: 'text', text: await fn(m.params.arguments ?? {}) }] } }); }
+      catch (e) { return reply({ id: m.id, result: { content: [{ type: 'text', text: `Failed: ${e.message}` }], isError: true } }); }
     }
-    default: return send({ id: m.id, error: { code: -32601, message: `method not found: ${m.method}` } });
+    default: return reply({ id: m.id, error: { code: -32601, message: `method not found: ${m.method}` } });
   }
 }
 
@@ -235,7 +266,7 @@ process.stdin.on('data', chunk => {
   while ((i = buffer.indexOf('\n')) >= 0) {
     const line = buffer.slice(0, i).trim(); buffer = buffer.slice(i + 1);
     if (!line) continue;
-    let m; try { m = JSON.parse(line); } catch { send({ id: null, error: { code: -32700, message: 'parse error' } }); continue; }
+    let m; try { m = JSON.parse(line); } catch { reply({ id: null, error: { code: -32700, message: 'parse error' } }); continue; }
     handle(m);
   }
 });

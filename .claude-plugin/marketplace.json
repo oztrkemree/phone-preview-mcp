@@ -1,0 +1,11 @@
+{
+  "name": "phone-preview",
+  "owner": { "name": "Emre Ozturk", "url": "https://github.com/oztrkemree" },
+  "plugins": [
+    {
+      "name": "phone-preview",
+      "source": "./",
+      "description": "See the screens your agent designs on your real phone, with a QR code per screen for your mockups."
+    }
+  ]
+}
